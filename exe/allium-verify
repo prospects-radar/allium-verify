@@ -1,0 +1,138 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Run Allium property tests directly from .allium specs — no code generation needed.
+#
+# Usage:
+#   allium-verify                                   # run all specs in spec/allium/
+#   allium-verify spec/allium/scoring.allium        # run a single spec
+#   allium-verify --iterations 500                  # more iterations
+#   allium-verify --seed 42                         # reproducible runs
+#   allium-verify --format progress                 # dots as tests run (default)
+#   allium-verify --format documentation            # one line per test with location
+#   allium-verify --format summary                  # silent run, failures at end only
+#   allium-verify --verbose                         # show per-test progress on stderr
+#   allium-verify --only validation,validation_pos  # run only these test types
+#   allium-verify --skip derived_rails,derived_spec # skip these test types
+#   allium-verify --help                            # this message
+
+require "optparse"
+require "allium-verify"
+
+# Boot Rails, load factories, and set up DB transactions — same as
+# RSpec's rails_helper.rb but for the Allium runner.
+#
+# The helper is loaded from the Rails app root (Dir.pwd). When run via
+# `bundle exec allium-verify` from the app root, this resolves to
+# spec/allium_helper.rb in the host application.
+helper_path = File.join(Dir.pwd, "spec", "allium_helper.rb")
+if File.exist?(helper_path)
+  require helper_path
+else
+  $stderr.puts "Warning: spec/allium_helper.rb not found in #{Dir.pwd}. " \
+               "Rails-backed tests will be skipped."
+end
+
+require "allium/runner"
+require "allium/formatters"
+
+DEFAULT_SPECS_DIR = File.join(Dir.pwd, "spec", "allium")
+
+options = {
+  iterations: 200,
+  seed: nil,
+  verbose: false,
+  format: "progress",
+  only_types: nil,
+  skip_types: nil
+}
+
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: allium-verify [OPTIONS] [FILE_OR_DIR ...]"
+  opts.separator ""
+  opts.separator "Run Allium property tests directly from AST — no Ruby code generation."
+  opts.separator ""
+
+  opts.on("-n", "--iterations N", Integer, "Number of random iterations per test (default: 200)") do |n|
+    options[:iterations] = n
+  end
+
+  opts.on("-s", "--seed SEED", Integer, "RNG seed for reproducible runs") do |s|
+    options[:seed] = s
+  end
+
+  opts.on("-f", "--format FORMAT", %w[progress documentation summary],
+          "Output format: progress (default), documentation, summary") do |f|
+    options[:format] = f
+  end
+
+  opts.on("-v", "--verbose", "Show per-test progress on stderr (independent of --format)") do
+    options[:verbose] = true
+  end
+
+  opts.on("--only TYPES", "Run only these test types (comma-separated, e.g. validation,derived_rails)") do |t|
+    options[:only_types] = t.split(",").map(&:strip)
+  end
+
+  opts.on("--skip TYPES", "Skip these test types (comma-separated, e.g. derived_spec,enum_spec)") do |t|
+    options[:skip_types] = t.split(",").map(&:strip)
+  end
+
+  opts.on("-h", "--help", "Show this help") do
+    puts opts
+    exit
+  end
+end
+
+parser.parse!(ARGV)
+
+formatter = Allium::Formatters.for(options[:format])
+
+targets = ARGV.empty? ? [DEFAULT_SPECS_DIR] : ARGV
+
+runner = Allium::Runner.new(
+  iterations: options[:iterations],
+  seed: options[:seed],
+  verbose: options[:verbose],
+  on_start:   formatter.method(:on_start),
+  on_result:  formatter.method(:on_result),
+  only_types: options[:only_types],
+  skip_types: options[:skip_types]
+)
+
+all_results = []
+start_time = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+targets.each do |target|
+  if File.directory?(target)
+    all_results.concat(runner.run_directory(target))
+  elsif File.file?(target)
+    begin
+      all_results.concat(runner.run_file(target))
+    rescue => e
+      r = Allium::Runner::Result.new(
+        spec_file: target,
+        test_name: "parse",
+        status: :error,
+        iterations: 0,
+        failures: [],
+        error: "#{e.class}: #{e.message}",
+        spec_line: nil,
+        backtrace: e.backtrace&.first(3),
+        test_type: :parse_error
+      )
+      formatter.on_result(r)
+      all_results << r
+    end
+  else
+    $stderr.puts "Not found: #{target}"
+  end
+end
+
+elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start_time
+
+formatter.finish(all_results, elapsed)
+
+# Exit with non-zero if any failures/errors
+exit_code = all_results.any? { |r| r.status == :fail || r.status == :error } ? 1 : 0
+exit(exit_code)
