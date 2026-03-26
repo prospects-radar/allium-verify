@@ -412,6 +412,14 @@ module Allium
       end
     end
 
+    def run_with_vcr(spec_file, test_name, &block)
+      if defined?(Allium::VcrCassette)
+        Allium::VcrCassette.wrap(spec_file, test_name, &block)
+      else
+        yield
+      end
+    end
+
     def filter_backtrace(bt)
       return [] unless bt
       app_lines = bt.reject { |l| l.include?("/gems/") || l.include?("/rubies/") }
@@ -1610,29 +1618,31 @@ module Allium
 
       begin
         run_in_transaction do
-          # Resolve the service context — try setup script first, fall back
-          # to annotation-driven @service_factories.
-          context = resolve_service_context(annotations, rule_decl, path, action_name)
+          run_with_vcr(path, test_name) do
+            # Resolve the service context — try setup script first, fall back
+            # to annotation-driven @service_factories.
+            context = resolve_service_context(annotations, rule_decl, path, action_name)
 
-          # Build the service params
-          service_params = { action: action_name.to_sym }
-          service_params.merge!(context[:params] || {})
+            # Build the service params
+            service_params = { action: action_name.to_sym }
+            service_params.merge!(context[:params] || {})
 
-          # The setup can provide an :around block that wraps the service call
-          # with application-specific context (tenant scope, current user, etc.).
-          # The runner itself has no knowledge of these concerns.
-          executor = -> {
-            result = service_class.new(params: service_params).call
-            unless result[:success]
-              failures << { iteration: 0,
-                            message: "Service returned error: #{result[:error] || result[:errors]}" }
+            # The setup can provide an :around block that wraps the service call
+            # with application-specific context (tenant scope, current user, etc.).
+            # The runner itself has no knowledge of these concerns.
+            executor = -> {
+              result = service_class.new(params: service_params).call
+              unless result[:success]
+                failures << { iteration: 0,
+                              message: "Service returned error: #{result[:error] || result[:errors]}" }
+              end
+            }
+
+            if context[:around]
+              context[:around].call(executor)
+            else
+              executor.call
             end
-          }
-
-          if context[:around]
-            context[:around].call(executor)
-          else
-            executor.call
           end
         end
       rescue => e
