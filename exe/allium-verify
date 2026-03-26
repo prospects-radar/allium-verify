@@ -14,9 +14,20 @@
 #   allium-verify --verbose                         # show per-test progress on stderr
 #   allium-verify --only validation,validation_pos  # run only these test types
 #   allium-verify --skip derived_rails,derived_spec # skip these test types
+#   allium-verify --parallel [N]                    # split files across N worker processes (default: CPU count)
+#   allium-verify --coverage [DIR]                  # write JSON coverage report (default: coverage/)
 #   allium-verify --help                            # this message
 
 require "optparse"
+require "json"
+require "tmpdir"
+require "fileutils"
+
+# Workers spawned in parallel mode inherit BUNDLE_GEMFILE from the parent
+# process (set by bundler). Adding bundler/setup here gives them the same
+# load path without needing a separate wrapper script.
+require "bundler/setup" if ENV["BUNDLE_GEMFILE"] && !defined?(Bundler)
+
 require "allium-verify"
 
 # Boot Rails, load factories, and set up DB transactions — same as
@@ -38,13 +49,32 @@ require "allium/formatters"
 
 DEFAULT_SPECS_DIR = File.join(Dir.pwd, "spec", "allium")
 
+# ── Active test types (used to distinguish tested vs acknowledged/skipped) ────
+
+ACTIVE_TEST_TYPES = %i[
+  config enum_alignment enum_spec derived_rails derived_oracle derived_spec
+  association projection rule_field validation validation_pos state_machine
+  let_eval invariant ensures_postcond rule_execution for_loop state_transition
+  contract_method surface_guarantee service_execution
+].freeze
+
+ACKNOWLEDGED_TEST_TYPES = %i[rule_acknowledged rule_skipped].freeze
+
+# ── Option parsing ─────────────────────────────────────────────────────────────
+
 options = {
   iterations: 200,
   seed: nil,
   verbose: false,
   format: "progress",
   only_types: nil,
-  skip_types: nil
+  skip_types: nil,
+  coverage: false,
+  coverage_dir: nil,
+  parallel: false,
+  parallel_count: nil,
+  worker_mode: false,
+  worker_output: nil
 }
 
 parser = OptionParser.new do |opts|
@@ -78,6 +108,25 @@ parser = OptionParser.new do |opts|
     options[:skip_types] = t.split(",").map(&:strip)
   end
 
+  opts.on("--coverage [DIR]",
+          "Write JSON coverage report (default dir: coverage/)") do |dir|
+    options[:coverage] = true
+    options[:coverage_dir] = dir || "coverage"
+  end
+
+  opts.on("--parallel [N]", Integer,
+          "Run in parallel across N worker processes (default: CPU count)") do |n|
+    options[:parallel] = true
+    options[:parallel_count] = n
+  end
+
+  # Internal flag: worker process writes JSON results to a temp file instead
+  # of printing, so the parent can aggregate them.
+  opts.on("--worker-output PATH", "Internal: write JSON results to PATH") do |path|
+    options[:worker_mode] = true
+    options[:worker_output] = path
+  end
+
   opts.on("-h", "--help", "Show this help") do
     puts opts
     exit
@@ -86,14 +135,222 @@ end
 
 parser.parse!(ARGV)
 
-formatter = Allium::Formatters.for(options[:format])
+# ── Helpers ────────────────────────────────────────────────────────────────────
+
+def cpu_count
+  return Integer(`nproc 2>/dev/null`.strip) rescue nil if RUBY_PLATFORM.include?("linux")
+  return Integer(`sysctl -n hw.logicalcpu 2>/dev/null`.strip) rescue nil if RUBY_PLATFORM.include?("darwin")
+  4
+end
+
+def collect_allium_files(targets)
+  files = []
+  targets.each do |target|
+    if File.directory?(target)
+      files.concat(Dir.glob(File.join(target, "**", "*.allium")).sort)
+    elsif File.file?(target)
+      files << target
+    else
+      $stderr.puts "Not found: #{target}"
+    end
+  end
+  files
+end
+
+def split_into_groups(files, count)
+  groups = Array.new(count) { [] }
+  files.each_with_index { |f, i| groups[i % count] << f }
+  groups.reject(&:empty?)
+end
+
+def result_to_h(r)
+  {
+    spec_file: r.spec_file,
+    test_name: r.test_name,
+    status: r.status.to_s,
+    iterations: r.iterations,
+    test_type: r.test_type.to_s,
+    error: r.error,
+    spec_line: r.spec_line,
+    failures: r.failures
+  }
+end
+
+def build_coverage_json(all_results)
+  by_file = Hash.new { |h, k| h[k] = {} }
+
+  all_results.each do |r|
+    file_key = File.basename(r[:spec_file])
+    rule_name = r[:test_name].match(/^rule (\w+)/i)&.[](1) ||
+                r[:test_name].split(/[\s:.]/).first ||
+                r[:test_name]
+
+    existing = by_file[file_key][rule_name]
+    if existing
+      existing[:tests] << { test_name: r[:test_name], test_type: r[:test_type], status: r[:status] }
+      if ACTIVE_TEST_TYPES.include?(r[:test_type].to_sym) &&
+         ACKNOWLEDGED_TEST_TYPES.include?(existing[:test_type].to_sym)
+        existing[:test_type] = r[:test_type]
+        existing[:status] = r[:status]
+      end
+    else
+      by_file[file_key][rule_name] = {
+        test_type: r[:test_type],
+        status: r[:status],
+        tests: [{ test_name: r[:test_name], test_type: r[:test_type], status: r[:status] }]
+      }
+    end
+  end
+
+  total   = 0
+  tested  = 0
+  acked   = 0
+  skipped = 0
+  failed  = 0
+  errored = 0
+
+  by_file.each_value do |rules|
+    rules.each_value do |info|
+      total += 1
+      tt = info[:test_type].to_sym
+      st = info[:status].to_sym
+      if ACKNOWLEDGED_TEST_TYPES.include?(tt)
+        acked += 1
+      elsif st == :skip
+        skipped += 1
+      elsif st == :fail
+        failed += 1
+        tested += 1
+      elsif st == :error
+        errored += 1
+        tested += 1
+      else
+        tested += 1
+      end
+    end
+  end
+
+  coverage_pct = total > 0 ? ((tested.to_f / total) * 100).round(1) : 0.0
+
+  {
+    generated_at: Time.now.iso8601,
+    summary: {
+      total:        total,
+      tested:       tested,
+      acknowledged: acked,
+      skipped:      skipped,
+      failed:       failed,
+      errored:      errored,
+      coverage_pct: coverage_pct
+    },
+    files: by_file
+  }
+end
+
+def write_coverage(coverage_dir, all_results)
+  FileUtils.mkdir_p(coverage_dir)
+  path = File.join(coverage_dir, "allium-coverage.json")
+  data = build_coverage_json(all_results)
+  File.write(path, JSON.pretty_generate(data))
+  [path, data[:summary]]
+end
+
+# ── Parallel mode ──────────────────────────────────────────────────────────────
+
+if options[:parallel] && !options[:worker_mode]
+  targets = ARGV.empty? ? [DEFAULT_SPECS_DIR] : ARGV
+  files   = collect_allium_files(targets)
+
+  if files.empty?
+    $stderr.puts "No .allium files found."
+    exit 1
+  end
+
+  worker_count = options[:parallel_count] || [cpu_count, files.length].min
+  groups = split_into_groups(files, worker_count)
+
+  puts "Running #{files.length} file(s) across #{groups.length} worker(s)..."
+
+  tmpdir  = Dir.mktmpdir("allium-parallel-")
+  pids    = []
+  outputs = []
+
+  pass_through = []
+  pass_through += ["--iterations", options[:iterations].to_s]
+  pass_through += ["--seed", options[:seed].to_s] if options[:seed]
+  pass_through += ["--only", options[:only_types].join(",")] if options[:only_types]
+  pass_through += ["--skip", options[:skip_types].join(",")] if options[:skip_types]
+
+  groups.each_with_index do |group_files, idx|
+    out_file = File.join(tmpdir, "worker-#{idx}.json")
+    outputs << out_file
+
+    cmd = [
+      RbConfig.ruby,
+      __FILE__,
+      "--format", "summary",
+      *pass_through,
+      "--worker-output", out_file,
+      *group_files
+    ]
+
+    pid = spawn(*cmd, out: $stdout, err: $stderr)
+    pids << pid
+  end
+
+  exit_codes = pids.map do |pid|
+    _, status = Process.wait2(pid)
+    status.exitstatus
+  end
+
+  all_results = outputs.flat_map do |path|
+    next [] unless File.exist?(path)
+    JSON.parse(File.read(path), symbolize_names: true)
+  rescue JSON::ParserError
+    []
+  end
+
+  FileUtils.rm_rf(tmpdir)
+
+  total   = all_results.count { |r| !%w[rule_acknowledged rule_skipped].include?(r[:test_type]) }
+  passed  = all_results.count { |r| r[:status] == "pass" && !%w[rule_acknowledged rule_skipped].include?(r[:test_type]) }
+  failed  = all_results.count { |r| r[:status] == "fail" }
+  errored = all_results.count { |r| r[:status] == "error" }
+  skipped = all_results.count { |r| r[:status] == "skip" && !%w[rule_acknowledged rule_skipped].include?(r[:test_type]) }
+  acked   = all_results.count { |r| r[:test_type] == "rule_acknowledged" }
+  skipd   = all_results.count { |r| r[:test_type] == "rule_skipped" }
+
+  puts ""
+  line = "#{total} tests, #{passed} passed, #{failed} failed, #{errored} errors, #{skipped} skipped"
+  line += ", #{skipd} rules skipped" if skipd > 0
+  line += ", #{acked} rules acknowledged" if acked > 0
+  puts line
+
+  if options[:coverage]
+    dir = options[:coverage_dir] || "coverage"
+    path, summary = write_coverage(dir, all_results)
+    puts "\nAllium coverage: #{summary[:coverage_pct]}% " \
+         "(#{summary[:tested]}/#{summary[:total]} rules actively tested) → #{path}"
+  end
+
+  overall_exit = exit_codes.any? { |c| c != 0 } ? 1 : 0
+  exit(overall_exit)
+end
+
+# ── Single-process mode (also used by workers) ─────────────────────────────────
+
+formatter = if options[:worker_mode]
+              Allium::Formatters.for("summary")
+            else
+              Allium::Formatters.for(options[:format])
+            end
 
 targets = ARGV.empty? ? [DEFAULT_SPECS_DIR] : ARGV
 
 runner = Allium::Runner.new(
   iterations: options[:iterations],
   seed: options[:seed],
-  verbose: options[:verbose],
+  verbose: options[:verbose] && !options[:worker_mode],
   on_start:   formatter.method(:on_start),
   on_result:  formatter.method(:on_result),
   only_types: options[:only_types],
@@ -131,8 +388,21 @@ end
 
 elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start_time
 
+# In worker mode: write JSON results for parent to aggregate, then exit
+if options[:worker_mode]
+  File.write(options[:worker_output], JSON.generate(all_results.map { |r| result_to_h(r) }))
+  exit_code = all_results.any? { |r| r.status == :fail || r.status == :error } ? 1 : 0
+  exit(exit_code)
+end
+
 formatter.finish(all_results, elapsed)
 
-# Exit with non-zero if any failures/errors
+if options[:coverage]
+  dir = options[:coverage_dir] || "coverage"
+  path, summary = write_coverage(dir, all_results.map { |r| result_to_h(r) })
+  puts "\nAllium coverage: #{summary[:coverage_pct]}% " \
+       "(#{summary[:tested]}/#{summary[:total]} rules actively tested) → #{path}"
+end
+
 exit_code = all_results.any? { |r| r.status == :fail || r.status == :error } ? 1 : 0
 exit(exit_code)
