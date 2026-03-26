@@ -355,7 +355,12 @@ module Allium
         case result.status
         when :fail  then suffix << "  #{colorize('FAILED',  :red)}"
         when :error then suffix << "  #{colorize('ERROR',   :red)}"
-        when :skip  then suffix << "  #{colorize('skipped', :gray)}" unless result.test_type == :rule_acknowledged
+        when :skip
+          unless result.test_type == :rule_acknowledged
+            reason = result.respond_to?(:error) ? result.error : nil
+            label  = reason ? "skipped: \#{reason}" : "skipped"
+            suffix << "  \#{colorize(label, :gray)}"
+          end
         end
         suffix
       end

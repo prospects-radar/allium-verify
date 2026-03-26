@@ -472,7 +472,8 @@ module Allium
         unless validator
           return Result.new(
             spec_file: path, test_name: test_name, status: :skip,
-            iterations: 1, failures: [], error: nil,
+            iterations: 1, failures: [],
+            error: "no Rails enum or inclusion validator found for #{rails_field_name}",
             spec_line: enum.line, backtrace: nil, test_type: :enum_alignment
           )
         end
@@ -488,7 +489,8 @@ module Allium
         unless enforced
           return Result.new(
             spec_file: path, test_name: test_name, status: :skip,
-            iterations: 1, failures: [], error: nil,
+            iterations: 1, failures: [],
+            error: "inclusion validator on #{rails_field_name} does not enforce",
             spec_line: enum.line, backtrace: nil, test_type: :enum_alignment
           )
         end
@@ -875,7 +877,8 @@ module Allium
       if model_class.respond_to?(:reflect_on_association) && model_class.reflect_on_association(field.to_sym)
         return Result.new(
           spec_file: path, test_name: test_name, status: :skip,
-          iterations: 1, failures: [], error: nil,
+          iterations: 1, failures: [],
+          error: "#{field} is an association — setting to nil may violate FK constraints",
           spec_line: line, backtrace: nil, test_type: :validation
         )
       end
@@ -1140,7 +1143,8 @@ module Allium
               # Report as skip rather than fail to avoid noise.
               Result.new(
                 spec_file: path, test_name: test_name, status: :skip,
-                iterations: 1, failures: [], error: nil,
+                iterations: 1, failures: [],
+                error: "model accepts transition — no ordering enforced",
                 spec_line: machine.transitions.first&.line, backtrace: nil,
                 test_type: :state_machine
               )
@@ -2120,7 +2124,8 @@ module Allium
       if implementors.empty?
         return Result.new(
           spec_file: path, test_name: test_name, status: :skip,
-          iterations: 0, failures: [], error: nil,
+          iterations: 0, failures: [],
+          error: "no implementing classes found for contract #{contract_name}",
           spec_line: method_decl.line, backtrace: nil, test_type: :contract_method
         )
       end
@@ -2161,7 +2166,8 @@ module Allium
 
       Result.new(
         spec_file: path, test_name: test_name, status: :skip,
-        iterations: 0, failures: [], error: nil,
+        iterations: 0, failures: [],
+        error: "prose guarantee — cannot be auto-tested",
         spec_line: guarantee.line, backtrace: nil, test_type: :surface_guarantee
       )
     end
